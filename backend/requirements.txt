@@ -1,2 +1,5 @@
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.32,<1.0
+funasr>=1.2.0
+huggingface_hub>=0.25.0
+numpy>=1.26,<3.0

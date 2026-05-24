@@ -1,13 +1,10 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-
-const cnt = ref(0)
-
-
+import ChatDialog from './components/ChatDialog.vue'
 </script>
 
 <template>
-  <h1 @click="addCnt">{{cnt}}</h1>
+  <ChatDialog />
 </template>
 
 <style scoped></style>
+

@@ -17,20 +17,22 @@ class InputAudioSession {
     }
     private readonly VAD_PARAMS = {
         vadFrameSamples: 512,
+        vadNegativeFramesBeforeEnd: 50,
         vadConfig: {
             positiveSpeechThreshold: 0.6,
             negativeSpeechThreshold: 0.4,
-            preSpeechPadMs: 30,
             redemptionMs: 500,
             minSpeechMs: 250,
             submitUserSpeechOnPause: false,
         },
     }
+    private readonly MAX_VAD_QUEUE_FRAMES = 16;
+    public onMessage?: (msg: any) => void;
 
     async open(): Promise<void> {
         const { audioContext, frameProcessNode, inputStream } = await this.setupAudioPipeline();
         await this.ensureBackendWebSocket()
-        await this.setupVAD(frameProcessNode, () => { });
+        await this.setupVAD(frameProcessNode);
         this.audioContext = audioContext;
         this.inputStream = inputStream;
     }
@@ -81,8 +83,7 @@ class InputAudioSession {
     }
 
     async setupVAD(
-        frameProcessNode: AudioWorkletNode,
-        resetEnhancer: () => void,
+        frameProcessNode: AudioWorkletNode
     ): Promise<void> {
         const vadURL = 'https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.27/dist/silero_vad_v5.onnx'
         const vadArrayBuffer = await (await fetch(vadURL)).arrayBuffer()
@@ -91,18 +92,28 @@ class InputAudioSession {
         let vadState = new window.ort.Tensor('float32', vadStateZeros, [2, 1, 128])
         const vadSr = new window.ort.Tensor('int64', [BigInt(this.config.sampleRate)])
 
+        const vadHelpers = {
+            negEndCounterEnabled: false,
+            negEndCounter: 0
+        };
+
+        const preSpeechQueue: Float32Array[] = [];
+        let isSpeechOngoing = false;
         const frameProcessorProcess = async (frame: Float32Array) => {
             const audioTensor = new window.ort.Tensor('float32', frame, [1, frame.length])
             const inputs = { input: audioTensor, state: vadState, sr: vadSr }
             const out = await vadSession.run(inputs)
             vadState = out.stateN
             const isSpeech = out.output.data[0]
+            // 返回 web.ts 原版所需的 isSpeech 与 notSpeech
             return { isSpeech, notSpeech: 1 - isSpeech }
         }
+        
         const frameProcessorReset = () => {
             vadState = new window.ort.Tensor('float32', vadStateZeros, [2, 1, 128]);
-            resetEnhancer();
+            console.log("VAD state has been reset");
         };
+        
         const frameProcessor = new window.vad.FrameProcessor(
             frameProcessorProcess,
             frameProcessorReset,
@@ -110,29 +121,85 @@ class InputAudioSession {
             this.VAD_PARAMS.vadFrameSamples / this.config.sampleRate * 1000
         );
 
-        const onFrameProcessorEvent = (ev: { msg: any; frame: Float32Array; probs: { isSpeech: number; }; }) => {
+        const onFrameProcessorEvent = (ev: { msg: any; frame: Float32Array; probs: { notSpeech: number; isSpeech:number; }; }) => {
             switch (ev.msg) {
                 case window.vad.Message.FrameProcessed:
-                    if (ev.probs.isSpeech >= this.VAD_PARAMS.vadConfig.positiveSpeechThreshold) {
-                        this.sendFrameToBackend(ev.frame)
+                    const is = Number(ev?.probs?.isSpeech ?? 0);
+                    if(is > this.VAD_PARAMS.vadConfig.positiveSpeechThreshold) {
+                        while (preSpeechQueue.length > 0) {
+                            const preFrame = preSpeechQueue.shift()!;
+                            this.sendFrameToBackend(preFrame);
+                        }
+                        this.sendFrameToBackend(ev.frame);
+                    } else {
+                        if(!isSpeechOngoing && preSpeechQueue.length < 3)
+                            preSpeechQueue.push(ev.frame);
+                    }
+                    if (vadHelpers.negEndCounterEnabled) {
+                        const ns = Number(ev?.probs?.notSpeech ?? 0);
+                        const nsHigh = ns > (1 - this.VAD_PARAMS.vadConfig.negativeSpeechThreshold);
+                        vadHelpers.negEndCounter = nsHigh ? (vadHelpers.negEndCounter + 1) : 0;
+                        if (vadHelpers.negEndCounter > this.VAD_PARAMS.vadNegativeFramesBeforeEnd) {
+                            this.socket?.send(JSON.stringify({action:'vad_speech_end'}));
+                            console.log('end0');
+                            vadHelpers.negEndCounterEnabled = false;
+                            vadHelpers.negEndCounter = 0;
+                        }
                     }
                     break
-                case window.vad.Message.SpeechStart:
+
+                case window.vad.Message.SpeechRealStart:
+                    isSpeechOngoing = true;
+                    vadHelpers.negEndCounterEnabled = true;
+                    vadHelpers.negEndCounter = 0;
                     break
+
                 case window.vad.Message.SpeechEnd:
+                    isSpeechOngoing = false;
+                    this.socket?.send(JSON.stringify({action:'vad_speech_end'}))
+                    console.log('end1')
+                    vadHelpers.negEndCounterEnabled = false;
+                    vadHelpers.negEndCounter = 0;
                     break
             }
         }
 
-        frameProcessNode.port.onmessage = async (event: MessageEvent<{ type?: string; frame?: Float32Array }>) => {
-            if (event.data?.type !== 'audioFrame' || !event.data.frame) {
-                return
-            }
+        const frameQueue: Float32Array[] = [];
+        let isProcessingFrameQueue = false;
 
-            await frameProcessor.process(event.data.frame, onFrameProcessorEvent)
+        frameProcessNode.port.onmessage = async (event: MessageEvent<{ type?: string; frame?: Float32Array }>) => {
+            if (event.data?.type === 'audioFrame' && event.data.frame) {
+                const frame = event.data.frame as Float32Array;
+                
+                // 将送给后端的音频上报独立于 VAD 的结果而实时全量发送（与 web.ts 逻辑同步）
+                // this.sendFrameToBackend(frame);
+                
+                if (frameQueue.length >= this.MAX_VAD_QUEUE_FRAMES) {
+                    frameQueue.splice(0, frameQueue.length - this.MAX_VAD_QUEUE_FRAMES + 1);
+                }
+                frameQueue.push(frame);
+
+                if (isProcessingFrameQueue) {
+                    return;
+                }
+
+                isProcessingFrameQueue = true;
+                try {
+                    while (frameQueue.length > 0) {
+                        const queuedFrame = frameQueue.shift();
+                        if (!queuedFrame) {
+                            continue;
+                        }
+                        await frameProcessor.process(queuedFrame, onFrameProcessorEvent);
+                    }
+                } finally {
+                    isProcessingFrameQueue = false;
+                }
+            }
         }
 
         frameProcessor.resume()
+        console.log("vad已经准备好了")
     }
 
     private async ensureBackendWebSocket(): Promise<void> {
@@ -159,6 +226,16 @@ class InputAudioSession {
 
             socket.onopen = () => {
                 cleanup()
+                
+                socket.onmessage = (event) => {
+                    if (typeof event.data === 'string') {
+                        try {
+                            const data = JSON.parse(event.data);
+                            this.onMessage?.(data);
+                        } catch(e) {}
+                    }
+                }
+                
                 resolve()
             }
             socket.onerror = () => {
