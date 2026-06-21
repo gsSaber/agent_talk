@@ -10,7 +10,7 @@ from funasr import AutoModel
 
 class ParaformerZH:
     DEFAULT_REPO_ID = "funasr/paraformer-zh"
-    DEFAULT_MIRROR = "https://hf-mirror.com"
+    DEFAULT_MIRROR = "https://huggingface.co/"
 
     def __init__(
         self,
@@ -30,12 +30,13 @@ class ParaformerZH:
         endpoint: str | None = None,
         force_download: bool = False,
     ) -> Path:
-        resolved_endpoint = endpoint or os.environ.get("HF_ENDPOINT") or self.DEFAULT_MIRROR
+        resolved_endpoint = self.DEFAULT_MIRROR
         self.model_dir = Path(snapshot_download(
             repo_id=repo_id,
             endpoint=resolved_endpoint,
             force_download=force_download,
             resume_download=not force_download,
+            local_files_only=False 
         ))
         return self.model_dir
 

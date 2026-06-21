@@ -7,4 +7,3 @@ import ChatDialog from './components/ChatDialog.vue'
 </template>
 
 <style scoped></style>
-

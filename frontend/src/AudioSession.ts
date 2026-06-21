@@ -1,5 +1,3 @@
-export { InputAudioSession }
-
 declare global {
     interface Window {
         ort: any
@@ -7,7 +5,8 @@ declare global {
     }
 }
 
-class InputAudioSession {
+class AudioSession {
+    
     private readonly backendWebSocketURL = 'ws://localhost:5174'
     private audioContext: AudioContext | null = null
     private inputStream: MediaStream | null = null
@@ -28,6 +27,9 @@ class InputAudioSession {
     }
     private readonly MAX_VAD_QUEUE_FRAMES = 16;
     public onMessage?: (msg: any) => void;
+    //以下是关于tts播放的变量
+    private audioBufferSources: AudioBufferSourceNode[] = [];
+    private audioTimeToPlay = 0;
 
     async open(): Promise<void> {
         const { audioContext, frameProcessNode, inputStream } = await this.setupAudioPipeline();
@@ -227,13 +229,15 @@ class InputAudioSession {
             socket.onopen = () => {
                 cleanup()
                 
-                socket.onmessage = (event) => {
-                    if (typeof event.data === 'string') {
-                        try {
+                socket.onmessage = async (event) => {
+                    try {
+                        if(typeof event.data === 'string') {
                             const data = JSON.parse(event.data);
                             this.onMessage?.(data);
-                        } catch(e) {}
-                    }
+                        } else if(event.data instanceof ArrayBuffer) {
+                            this.handleAudioChunk(event.data);
+                        }
+                    } catch(e) {}
                 }
                 
                 resolve()
@@ -249,7 +253,6 @@ class InputAudioSession {
         if (this.socket?.readyState !== WebSocket.OPEN) {
             return
         }
-
         this.socket.send(this.float32ToInt16(frame))
     }
 
@@ -261,4 +264,30 @@ class InputAudioSession {
         }
         return int16.buffer
     }
+
+    private handleAudioChunk(pcm_chunk_int16: ArrayBuffer): void {
+        if (!this.audioContext) {
+            throw new Error('Session not started');
+        }
+        const int16 = new Int16Array(pcm_chunk_int16);
+        if (int16.length === 0) return;
+        const float32 = new Float32Array(int16.length);
+        int16.forEach((value, index) => {
+            float32[index] = value / 32768;
+        });
+        // Schedule audio play
+        const buffer = this.audioContext.createBuffer(1, float32.length, this.config.sampleRate);
+        buffer.getChannelData(0).set(float32);
+        const source = this.audioContext.createBufferSource();
+        source.buffer = buffer;
+        source.connect(this.audioContext.destination);
+        const currentTime = this.audioContext.currentTime;
+        if (this.audioTimeToPlay < currentTime) {
+            this.audioTimeToPlay = currentTime;
+        }
+        source.start(this.audioTimeToPlay);
+        this.audioTimeToPlay += buffer.duration / source.playbackRate.value;
+    }
 }
+
+export { AudioSession }
